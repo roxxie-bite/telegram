@@ -204,6 +204,17 @@ class NexusClient:
         data = await self.request("GET", f"/v1/games/{quote(game_domain)}.json")
         return data if isinstance(data, dict) else {}
 
+    async def tracked_mods(self, game_domain: Optional[str] = None) -> list[dict[str, Any]]:
+        if game_domain:
+            game_domain = _game_or_raise(game_domain)
+            data = await self.request("GET", f"/v1/user/tracked_mods.json", params={"game_id": game_domain})
+        else:
+            data = await self.request("GET", "/v1/user/tracked_mods.json")
+    
+        if isinstance(data, dict) and "tracked_mods" in data:
+            return data["tracked_mods"]
+        return data if isinstance(data, list) else []
+
     async def updated_mods(self, game_domain: str, period: str = "1d") -> list[dict[str, Any]]:
         game_domain = _game_or_raise(game_domain)
         period = period.lower()
@@ -855,6 +866,9 @@ async def cmd_nexus_help(m: Message):
 <b>Автопроверка:</b>
 <code>/nexusauto [on|off|минуты]</code> — авто-проверка watchlist
 
+<b>Синхронизация:</b>
+<code>/nexussync</code> — синхронизировать отслеживаемые моды с сайта
+
 <b>Примеры:</b>
 <code>/nexusgame mountandblade2bannerlord</code>
 <code>/nexusadd https://www.nexusmods.com/mountandblade2bannerlord/mods/1234</code>
@@ -993,6 +1007,74 @@ async def _check_one(game: str, mod_id: int) -> tuple[dict[str, Any], NexusWatch
     store.upsert(item)
     return result, item
 
+# Добавь в секцию Bot commands:
+
+@router.message(Command("nexussync"))
+async def cmd_nexus_sync(m: Message):
+    """Синхронизирует отслеживаемые моды с сайта в watchlist бота."""
+    if not _owner_check(m):
+        return
+    
+    try:
+        status = await m.answer("🔄 Синхронизирую отслеживаемые моды с Nexus Mods...", parse_mode="HTML")
+        
+        # Получаем список отслеживаемых модов
+        tracked = await get_client().tracked_mods()
+        
+        if not tracked:
+            await status.edit_text(
+                "ℹ️ <b>Нет отслеживаемых модов</b>\n\n"
+                "Отслеживай моды на сайте Nexus Mods, и они автоматически появятся здесь.",
+                parse_mode="HTML"
+            )
+            return
+        
+        store = get_store()
+        added_count = 0
+        updated_count = 0
+        
+        for mod_info in tracked:
+            game = mod_info.get("domain_name") or mod_info.get("game_domain")
+            mod_id = mod_info.get("mod_id") or mod_info.get("id")
+            
+            if not game or not mod_id:
+                continue
+            
+            try:
+                # Проверяем, есть ли мод уже в watchlist
+                key = f"{game.lower()}:{int(mod_id)}"
+                is_new = key not in store.items
+                
+                # Получаем информацию о моде
+                result = await check_mod_update(game, mod_id)
+                item = store.items.get(key) or NexusWatchItem(game=result["game"], mod_id=result["mod_id"])
+                apply_snapshot(item, result)
+                store.upsert(item)
+                
+                if is_new:
+                    added_count += 1
+                else:
+                    updated_count += 1
+                    
+                await asyncio.sleep(0.3)  # Не перегружаем API
+                
+            except Exception as exc:
+                logger.warning("⚠️ Не удалось синхронизировать %s/%s: %s", game, mod_id, exc)
+        
+        await status.edit_text(
+            f"✅ <b>Синхронизация завершена</b>\n\n"
+            f"📊 <b>Результат:</b>\n"
+            f"• Добавлено новых: <b>{added_count}</b>\n"
+            f"• Обновлено: <b>{updated_count}</b>\n"
+            f"• Всего в watchlist: <b>{len(store.items)}</b>\n\n"
+            f"{rate_limit_text()}",
+            parse_mode="HTML"
+        )
+        
+    except Exception as exc:
+        await _reply_env_error(m, exc)
+
+
 @router.message(Command("nexuscheck"))
 async def cmd_nexus_check(m: Message):
     if not _owner_check(m):
@@ -1095,6 +1177,9 @@ async def cmd_nexus_info(m: Message):
         )
     except Exception as exc:
         await _reply_env_error(m, exc)
+
+
+
 
 async def _send_mod_list(m: Message, title: str, game: str, mods: list[dict[str, Any]]) -> None:
     if not mods:
@@ -1357,6 +1442,45 @@ async def _watcher_loop() -> None:
             get_store().meta["last_auto_check"] = int(time.time())
             get_store().save()
             logger.info("✅ Nexus watcher check finished: %s mods", len(items))
+
+            # 3. Синхронизируем отслеживаемые моды с сайта
+            try:
+                tracked = await get_client().tracked_mods()
+                store = get_store()
+                sync_count = 0
+                
+                for mod_info in tracked[:20]:  # Ограничиваем для безопасности
+                    game = mod_info.get("domain_name") or mod_info.get("game_domain")
+                    mod_id = mod_info.get("mod_id") or mod_info.get("id")
+                    
+                    if not game or not mod_id:
+                        continue
+                    
+                    key = f"{game.lower()}:{int(mod_id)}"
+                    if key not in store.items:
+                        try:
+                            result = await check_mod_update(game, mod_id)
+                            item = NexusWatchItem(game=result["game"], mod_id=result["mod_id"])
+                            apply_snapshot(item, result)
+                            store.upsert(item)
+                            sync_count += 1
+                            
+                            # Уведомляем о новом моде
+                            await _bot_instance.send_message(
+                                _owner_id,
+                                f"🔄 <b>Автосинхронизация</b>\n\n" + format_watch_item(item),
+                                parse_mode="HTML",
+                                disable_web_page_preview=True
+                            )
+                            await asyncio.sleep(1)
+                        except Exception as exc:
+                            logger.warning("⚠️ Auto-sync failed for %s/%s: %s", game, mod_id, exc)
+                
+                if sync_count > 0:
+                    logger.info("✅ Auto-sync: добавлено %d новых модов из отслеживаемых", sync_count)
+                    
+            except Exception as exc:
+                logger.warning("⚠️ Auto-sync tracked mods failed: %s", exc)
             
             # 2. Проверяем новые моды для отслеживаемых игр
             tracked_games = store.get_tracked_games()
