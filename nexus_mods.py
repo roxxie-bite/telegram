@@ -1334,32 +1334,43 @@ async def check_new_mods_for_game(game: str) -> list[dict[str, Any]]:
     tracked = store.get_tracked_games()
     if game not in tracked or not tracked[game].get("enabled"):
         return []
-    
     known_ids = store.get_known_mod_ids(game)
     mods = await get_client().latest_added(game)
-    
+
     new_mods = []
     all_ids = []
     for mod in mods:
         mod_id = mod.get("mod_id") or mod.get("id")
-        if mod_id:
-            all_ids.append(int(mod_id))
-            if int(mod_id) not in known_ids:
-                new_mods.append(mod)
-    
-    # Обновляем список известных модов
+        if not mod_id:
+            continue
+        mid = int(mod_id)
+        all_ids.append(mid)
+
+        # 🔒 Фильтр: только опубликованные/публичные моды
+        if not _is_public_mod(mod):
+            logger.debug("🚫 Пропускаем непубличный мод %s/%s (status=%s)",
+                         game, mid, mod.get("status"))
+            continue
+
+        if mid not in known_ids:
+            new_mods.append(mod)
+
+    # Обновляем список известных модов (включая непубличные, чтобы не спамить позже)
     if all_ids:
         store.update_known_mod_ids(game, all_ids)
-    
     return new_mods
-
 
 async def send_new_mod_notification(bot: Bot, owner_id: int, game: str, mod: dict[str, Any]) -> None:
     """Отправляет уведомление о новом моде с фотографиями."""
     mod_id = mod.get("mod_id") or mod.get("id")
     if not mod_id:
         return
-    
+
+    # 🔒 Повторная проверка — вдруг мод уже скрыли
+    if not _is_public_mod(mod):
+        logger.info("ℹ️ Мод %s/%s больше не публичный, уведомление пропущено", game, mod_id)
+        return
+
     text = format_new_mod(mod, game)
     
     # Пытаемся получить изображения
@@ -1397,6 +1408,38 @@ async def send_new_mod_notification(bot: Bot, owner_id: int, game: str, mod: dic
         logger.info("ℹ️ Изображений нет, отправляю только текст для %s/%d", game, mod_id)
         # Нет изображений — отправляем только текст
         await bot.send_message(owner_id, text, parse_mode="HTML", reply_markup=keyboard, disable_web_page_preview=True)
+
+
+def _is_public_mod(mod: dict[str, Any]) -> bool:
+    """
+    Проверяет, что мод опубликован и публично доступен.
+    Nexus API статусы:
+      0 = Not published
+      1 = Published (единственный публичный)
+      2 = Hidden
+      3 = Spam
+      4 = Pending approval
+    """
+    # Явный статус
+    status = mod.get("status")
+    if status is not None:
+        try:
+            if int(status) != 1:
+                return False
+        except (TypeError, ValueError):
+            pass
+
+    # Флаг доступности (иногда API отдаёт его отдельно)
+    available = mod.get("available")
+    if available is not None and not bool(available):
+        return False
+
+    # Признак публикации — наличие published/uploaded timestamp
+    pub_ts = mod.get("published_timestamp") or mod.get("uploaded_timestamp")
+    if pub_ts is None:
+        return False
+
+    return True
 
 # =========================
 # Automatic watcher
@@ -1449,21 +1492,25 @@ async def _watcher_loop() -> None:
                 store = get_store()
                 sync_count = 0
                 
-                for mod_info in tracked[:20]:  # Ограничиваем для безопасности
+                # внутри _watcher_loop, в блоке "Синхронизируем отслеживаемые моды с сайта"
+                for mod_info in tracked[:20]:
                     game = mod_info.get("domain_name") or mod_info.get("game_domain")
                     mod_id = mod_info.get("mod_id") or mod_info.get("id")
-                    
                     if not game or not mod_id:
                         continue
-                    
                     key = f"{game.lower()}:{int(mod_id)}"
                     if key not in store.items:
                         try:
                             result = await check_mod_update(game, mod_id)
+                            # 🔒 Проверяем, что мод реально опубликован
+                            if not _is_public_mod(result.get("mod", {})):
+                                logger.debug("🚫 Автосинхронизация: мод %s/%s не публичный", game, mod_id)
+                                continue
                             item = NexusWatchItem(game=result["game"], mod_id=result["mod_id"])
                             apply_snapshot(item, result)
                             store.upsert(item)
                             sync_count += 1
+            
                             
                             # Уведомляем о новом моде
                             await _bot_instance.send_message(
