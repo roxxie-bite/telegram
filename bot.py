@@ -284,6 +284,30 @@ def markdown_to_html(text: str) -> str:
     code_blocks = []
     inline_codes = []
     links = []
+    tables = []
+
+    def stash_table(m):
+        # GFM-таблица -> аккуратная моноширинная (в legacy HTML таблиц нет)
+        block = m.group(0)
+        rows = []
+        for line in block.strip().split("\n"):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            rows.append(cells)
+        # Вторая строка обязана быть разделителем: | --- | :---: | ---: |
+        if len(rows) < 2 or not all(re.fullmatch(r":?-{2,}:?", c) for c in rows[1]):
+            return block  # это не таблица — оставляем как есть
+        header, body = rows[0], rows[2:]
+        ncols = max(len(r) for r in [header] + body)
+        all_rows = [r + [""] * (ncols - len(r)) for r in [header] + body]
+        widths = [max(len(c) for c in col) for col in zip(*all_rows)]
+        out = []
+        for i, r in enumerate(all_rows):
+            out.append(" | ".join(c.ljust(w) for c, w in zip(r, widths)))
+            if i == 0:
+                out.append("-+-".join("-" * w for w in widths))
+        tables.append("<pre>" + html.escape("\n".join(out)) + "</pre>")
+        return f"\x00TB{len(tables)-1}\x00"
+    text = re.sub(r'(?:^[ \t]*\|[^\n]*\|[ \t]*$)(?:\n[ \t]*\|[^\n]*\|[ \t]*$)+', stash_table, text, flags=re.MULTILINE)
 
     def stash_code_block(m):
         lang = (m.group(1) or "").strip()
@@ -304,11 +328,22 @@ def markdown_to_html(text: str) -> str:
         return f"\x00LK{len(links)-1}\x00"
     text = re.sub(r'\[([^\]]+)\]\((https?://[^\s\)]+)\)', stash_link, text)
 
+    # Спойлеры ||текст|| (как в клиенте)
+    text = re.sub(r'\|\|(.+?)\|\|', lambda m: f"\x01P\x01{m.group(1)}\x01p\x01", text, flags=re.DOTALL)
+
+    # Блочные формулы $$...$$: legacy не умеет рендерить математику,
+    # показываем исходник LaTeX моноширинно (в rich-режиме рендерятся нативно)
+    text = re.sub(r'\$\$(.+?)\$\$', lambda m: f"\x01M\x01{m.group(1).strip()}\x01m\x01", text, flags=re.DOTALL)
+
     text = re.sub(r'^#{1,6}[ \t]+(.+?)[ \t]*$', lambda m: f"\x01B\x01{m.group(1)}\x01b\x01", text, flags=re.MULTILINE)
 
     def stash_blockquote(m):
         lines = [re.sub(r'^>[ \t]?', '', line) for line in m.group(0).split('\n')]
-        return "\x01Q\x01" + "\n".join(lines) + "\x01q\x01"
+        inner = "\n".join(lines)
+        # Длинные цитаты делаем сворачиваемыми
+        if len(inner) > 180:
+            return "\x01X\x01" + inner + "\x01q\x01"
+        return "\x01Q\x01" + inner + "\x01q\x01"
     text = re.sub(r'^>.*(?:\n>.*)*', stash_blockquote, text, flags=re.MULTILINE)
 
     text = re.sub(r'^([ \t]*)[-*+][ \t]+', r'\1• ', text, flags=re.MULTILINE)
@@ -322,11 +357,213 @@ def markdown_to_html(text: str) -> str:
             .replace('\x01B\x01', '<b>').replace('\x01b\x01', '</b>')
             .replace('\x01I\x01', '<i>').replace('\x01i\x01', '</i>')
             .replace('\x01S\x01', '<s>').replace('\x01s\x01', '</s>')
-            .replace('\x01Q\x01', '<blockquote>').replace('\x01q\x01', '</blockquote>'))
+            .replace('\x01P\x01', '<tg-spoiler>').replace('\x01p\x01', '</tg-spoiler>')
+            .replace('\x01M\x01', '<code>').replace('\x01m\x01', '</code>')
+            .replace('\x01Q\x01', '<blockquote>').replace('\x01X\x01', '<blockquote expandable>')
+            .replace('\x01q\x01', '</blockquote>'))
     text = re.sub(r'\x00CB(\d+)\x00', lambda m: code_blocks[int(m.group(1))], text)
     text = re.sub(r'\x00IC(\d+)\x00', lambda m: inline_codes[int(m.group(1))], text)
     text = re.sub(r'\x00LK(\d+)\x00', lambda m: links[int(m.group(1))], text)
+    text = re.sub(r'\x00TB(\d+)\x00', lambda m: tables[int(m.group(1))], text)
     return text
+
+
+# ================= RICH MESSAGES (Telegram Bot API 10.1+) =================
+# Нативное «богатое» форматирование ответов AI: настоящие таблицы, заголовки,
+# вложенные списки, формулы ($..$ / $$..$$), сворачиваемые цитаты и код
+# с подсветкой синтаксиса — как в новых сообщениях Telegram.
+# Вызовы идут напрямую в Bot API, поэтому не зависят от версии aiogram.
+# При любой ошибке бот автоматически откатывается на прежний HTML-вывод.
+
+RICH_FORMAT_ENABLED = os.getenv("RICH_FORMAT", "1").strip().lower() in ("1", "true", "yes", "on")
+RICH_MAX_LENGTH = 30000   # лимит Telegram — 32 768 символов на rich-сообщение, берём с запасом
+RICH_FAIL_LIMIT = 5       # после стольких ошибок подряд rich отключается до рестарта
+TG_API_BASE = "https://api.telegram.org/bot" + str(BOT_TOKEN)
+
+RICH_FORMAT_HINT = (
+    "Оформляй ответы в Markdown: заголовки (##, ###), списки, **жирный**, *курсив*, "
+    "`инлайн-код`, блоки кода с указанием языка (например ```python), "
+    "Markdown-таблицы (| колонка | колонка |), цитаты (>), спойлеры (||текст||). "
+    "Математические формулы записывай в LaTeX: инлайновые в $...$, отдельные блоки в $$...$$."
+)
+
+_rich_fail_streak = 0
+
+
+def _rich_ok() -> None:
+    global _rich_fail_streak
+    _rich_fail_streak = 0
+
+
+def _rich_fail() -> None:
+    global _rich_fail_streak, RICH_FORMAT_ENABLED
+    _rich_fail_streak += 1
+    if _rich_fail_streak >= RICH_FAIL_LIMIT and RICH_FORMAT_ENABLED:
+        RICH_FORMAT_ENABLED = False
+        logger.warning(f"⚠️ Rich-формат отключён до перезапуска: {RICH_FAIL_LIMIT} ошибок подряд")
+
+
+async def _tg_api_call(method: str, payload: dict) -> dict:
+    """Прямой вызов метода Bot API (возвращает разобранный JSON-ответ)."""
+    def _post():
+        return requests.post(f"{TG_API_BASE}/{method}", json=payload, timeout=30)
+    try:
+        resp = await asyncio.to_thread(_post)
+        try:
+            return resp.json()
+        except ValueError:
+            return {"ok": False, "description": f"HTTP {resp.status_code}"}
+    except requests.RequestException as e:
+        return {"ok": False, "description": str(e)[:200]}
+
+
+def _markdown_segments(text: str) -> list[str]:
+    """Делит markdown на верхнеуровневые блоки (абзацы, таблицы, код-блоки), не разрывая их."""
+    segments, current = [], []
+    in_code = False
+
+    def flush():
+        if current:
+            segments.append("\n".join(current))
+            current.clear()
+
+    for line in text.split("\n"):
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            if in_code:
+                current.append(line)
+                flush()
+                in_code = False
+            else:
+                flush()
+                current.append(line)
+                in_code = True
+            continue
+        if in_code:
+            current.append(line)
+            continue
+        if current and current[-1].lstrip().startswith("|") and not stripped.startswith("|"):
+            flush()  # таблица закончилась — дальше новый блок
+        if stripped.startswith("|"):
+            current.append(line)
+            continue
+        if not stripped:
+            flush()
+            continue
+        current.append(line)
+    flush()
+    return segments
+
+
+def split_markdown_for_rich(text: str, limit: int = RICH_MAX_LENGTH) -> list[str]:
+    """Режет длинный markdown на части по границам блоков (лимит rich-сообщения)."""
+    if len(text) <= limit:
+        return [text]
+    parts, buf = [], ""
+    for seg in _markdown_segments(text):
+        candidate = (buf + "\n\n" + seg) if buf else seg
+        if len(candidate) <= limit:
+            buf = candidate
+            continue
+        if buf:
+            parts.append(buf)
+            buf = ""
+        while len(seg) > limit:
+            cut = seg.rfind("\n", 0, limit)
+            if cut <= 0:
+                cut = limit
+            parts.append(seg[:cut])
+            seg = seg[cut:].lstrip("\n")
+        buf = seg
+    if buf:
+        parts.append(buf)
+    return parts or [text[:limit]]
+
+
+async def _send_rich_parts(m, answer_md: str) -> None:
+    """Отправляет очень длинный markdown серией rich-сообщений.
+    Если какая-то часть не ушла — она отправляется классическим HTML."""
+    parts = split_markdown_for_rich(answer_md)
+    for i, part in enumerate(parts):
+        resp = await _tg_api_call("sendRichMessage", {
+            "chat_id": m.chat.id,
+            "rich_message": {"markdown": part},
+        })
+        if resp.get("ok"):
+            _rich_ok()
+            if i < len(parts) - 1:
+                await asyncio.sleep(0.3)
+        else:
+            _rich_fail()
+            logger.warning(f"⚠️ sendRichMessage ошибка (часть {i + 1}): {resp.get('description', 'неизвестно')}")
+            await send_long_message(m, markdown_to_html(part), parse_mode="HTML")
+
+
+async def _send_legacy_ai_answer(m, status_msg, answer_md: str) -> None:
+    """Прежний вариант вывода: HTML через aiogram (как было до rich-режима)."""
+    answer_html = markdown_to_html(answer_md)
+    if len(answer_html) <= MAX_MESSAGE_LENGTH:
+        try:
+            await status_msg.edit_text(answer_html, parse_mode="HTML")
+            return
+        except Exception as e:
+            logger.warning(f"⚠️ Не удалось отредактировать сообщение: {e}")
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
+    await send_long_message(m, answer_html, parse_mode="HTML")
+
+
+async def send_ai_answer(m, status_msg, answer_md: str) -> None:
+    """Красивый вывод ответа AI.
+
+    1) Пробуем превратить статус «думаю…» в rich-сообщение прямо на месте
+       (editMessageText + rich_message) — таблицы, формулы, заголовки.
+    2) Если не вышло — удаляем статус и шлём новым rich-сообщением
+       (длинные ответы автоматически делятся на части).
+    3) Если rich недоступен — откат на прежний HTML-вывод.
+    """
+    if not RICH_FORMAT_ENABLED:
+        await _send_legacy_ai_answer(m, status_msg, answer_md)
+        return
+
+    # 1) Редактируем статус на месте
+    if len(answer_md) <= RICH_MAX_LENGTH:
+        resp = await _tg_api_call("editMessageText", {
+            "chat_id": status_msg.chat.id,
+            "message_id": status_msg.message_id,
+            "rich_message": {"markdown": answer_md},
+        })
+        if resp.get("ok"):
+            _rich_ok()
+            logger.info("✨ Ответ оформлен как rich-сообщение (edit)")
+            return
+        logger.info(f"ℹ️ Rich-edit не сработал ({resp.get('description', '?')}) — отправляю новым сообщением")
+
+    # 2) Новое rich-сообщение
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
+    if len(answer_md) <= RICH_MAX_LENGTH:
+        resp = await _tg_api_call("sendRichMessage", {
+            "chat_id": m.chat.id,
+            "rich_message": {"markdown": answer_md},
+        })
+        if resp.get("ok"):
+            _rich_ok()
+            logger.info("✨ Ответ оформлен как rich-сообщение")
+            return
+        _rich_fail()
+        logger.warning(f"⚠️ sendRichMessage ошибка: {resp.get('description', '?')}")
+    else:
+        await _send_rich_parts(m, answer_md)
+        return
+
+    # 3) Полный откат на классический HTML
+    await _send_legacy_ai_answer(m, status_msg, answer_md)
+
 
 # === ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ===
 bot_running = True
@@ -1059,6 +1296,8 @@ async def ask_ai_http(prompt: str, history: list = None, model_key: str = None, 
         memory_text = ai_memory.get(selected_model_key, "")
         if memory_text:
             messages.append({"role": "system", "content": memory_text})
+        if RICH_FORMAT_ENABLED:
+            messages.append({"role": "system", "content": RICH_FORMAT_HINT})
         if history:
             for msg in history:
                 role = "user" if msg.get("role") == "user" else "assistant"
@@ -1410,22 +1649,8 @@ async def handle_ai_conversation(m: Message):
     if result["success"]:
         answer_text = result["text"]
         ai_conversations[user_id].append({"role": "assistant", "text": answer_text})
-        answer_html = markdown_to_html(answer_text)
-        
-        if len(answer_html) <= MAX_MESSAGE_LENGTH:
-            try:
-                await status_msg.edit_text(answer_html, parse_mode="HTML")
-            except Exception as e:
-                logger.warning(f"⚠️ Не удалось отредактировать сообщение: {e}")
-                await status_msg.delete()
-                await send_long_message(m, answer_html, parse_mode="HTML")
-        else:
-            try:
-                await status_msg.delete()
-            except Exception:
-                pass
-            await send_long_message(m, answer_html, parse_mode="HTML")
-        logger.info(f"🤖 AI диалог [{user_id}]: '{prompt[:50]}...' → ответ ({len(answer_html)} символов)")
+        await send_ai_answer(m, status_msg, answer_text)
+        logger.info(f"🤖 AI диалог [{user_id}]: '{prompt[:50]}...' → ответ ({len(answer_text)} символов)")
     else:
         await status_msg.edit_text(f"{EMOJI['error']} Не удалось получить ответ. Попробуй ещё раз позже.", parse_mode="HTML")
         logger.warning(f"⚠️ AI диалог [{user_id}] ошибка после {AI_MAX_RETRIES} попыток: {result['error']}")
@@ -1456,23 +1681,11 @@ async def handle_ai_photo(m: Message):
             ai_conversations[user_id].append({"role": "assistant", "text": answer_text})
             if len(ai_conversations[user_id]) > MAX_AI_HISTORY:
                 ai_conversations[user_id] = ai_conversations[user_id][-MAX_AI_HISTORY:]
-                
-            answer_html = markdown_to_html(answer_text)
-            fallback_note = ""
             if result.get("fallback"):
                 used = result.get("model_used", "vision-модель")
-                fallback_note = f"\n\n<i>🖼️ Текущая модель не поддержала изображение. Использована: {safe_html_text(used)}</i>"
-            answer_html += fallback_note
-            
-            if len(answer_html) <= MAX_MESSAGE_LENGTH:
-                try:
-                    await status_msg.edit_text(answer_html, parse_mode="HTML")
-                except Exception:
-                    await status_msg.delete()
-                    await send_long_message(m, answer_html, parse_mode="HTML")
-            else:
-                await status_msg.delete()
-                await send_long_message(m, answer_html, parse_mode="HTML")
+                answer_text += f"\n\n*🖼️ Текущая модель не поддержала изображение. Использована: {used}*"
+            await send_ai_answer(m, status_msg, answer_text)
+        
             logger.info(f"🖼️ AI фото [{user_id}] → модель {result.get('model_used', current_ai_model)}")
         else:
             await status_msg.edit_text(f"{EMOJI['error']} Не удалось обработать изображение.\n\n<i>{safe_html_text(result['error'])}</i>", parse_mode="HTML")
@@ -1525,19 +1738,9 @@ async def handle_ai_voice(m: Message):
         if ai_result["success"]:
             answer_text = ai_result["text"]
             ai_conversations[user_id].append({"role": "assistant", "text": answer_text})
-            answer_html = markdown_to_html(answer_text)
-            if len(answer_html) <= MAX_MESSAGE_LENGTH:
-                try:
-                    await think_msg.edit_text(answer_html, parse_mode="HTML")
-                except Exception as e:
-                    logger.warning(f"⚠️ Не удалось отредактировать: {e}")
-                    await think_msg.delete()
-                    await send_long_message(m, answer_html, parse_mode="HTML")
-            else:
-                try: await think_msg.delete()
-                except Exception: pass
-                await send_long_message(m, answer_html, parse_mode="HTML")
-            logger.info(f"🤖 AI голос [{user_id}]: '{transcribed_text[:50]}...' → ответ ({len(answer_html)} символов)")
+            await send_ai_answer(m, think_msg, answer_text)
+        
+            logger.info(f"🤖 AI голос [{user_id}]: '{transcribed_text[:50]}...' → ответ ({len(answer_text)} символов)")
         else:
             await think_msg.edit_text(f"{EMOJI['error']} Не удалось получить ответ. Попробуй ещё раз позже.", parse_mode="HTML")
             logger.warning(f"⚠️ AI голос [{user_id}] ошибка после {AI_MAX_RETRIES} попыток: {ai_result['error']}")
@@ -1888,14 +2091,11 @@ async def cmd_ai(m: Message):
         result = await run_with_animation(status_msg, VISION_PHRASES, _do_vision_single())
         
         if result["success"]:
-            answer = markdown_to_html(result["text"])
+            answer_md = result["text"]
             if result.get("fallback"):
-                answer += f"\n\n<i>🖼️ Текущая модель не поддержала изображение. Использована: {safe_html_text(result.get('model_used', 'vision-модель'))}</i>"
-            if len(answer) <= MAX_MESSAGE_LENGTH:
-                await status_msg.edit_text(f"{PREMIUM_EMOJI['sparkle']} <b>AI:</b>\n\n{answer}", parse_mode="HTML")
-            else:
-                await status_msg.delete()
-                await send_long_message(m, f"{PREMIUM_EMOJI['sparkle']} <b>AI:</b>\n\n{answer}", parse_mode="HTML")
+                answer_md += f"\n\n*🖼️ Текущая модель не поддержала изображение. Использована: {result.get('model_used', 'vision-модель')}*"
+            await send_ai_answer(m, status_msg, "✨ **AI:**\n\n" + answer_md)
+        
         else:
             await status_msg.edit_text(f"{EMOJI['error']} Не удалось обработать изображение.\n\n<i>{safe_html_text(result['error'])}</i>", parse_mode="HTML")
         return
@@ -1910,13 +2110,8 @@ async def cmd_ai(m: Message):
         result = await run_with_animation(status_msg, THINKING_PHRASES, _do_ai_single())
         
         if result["success"]:
-            answer = markdown_to_html(result["text"])
-            if len(answer) <= MAX_MESSAGE_LENGTH:
-                await status_msg.edit_text(f"{PREMIUM_EMOJI['sparkle']} <b>AI:</b>\n\n{answer}", parse_mode="HTML")
-            else:
-                await status_msg.delete()
-                await send_long_message(m, f"{PREMIUM_EMOJI['sparkle']} <b>AI:</b>\n\n{answer}", parse_mode="HTML")
-            logger.info(f"🤖 AI: '{prompt[:50]}...' → ответ ({len(answer)} символов)")
+            await send_ai_answer(m, status_msg, "✨ **AI:**\n\n" + result["text"])
+            logger.info(f"🤖 AI: '{prompt[:50]}...' → ответ ({len(result['text'])} символов)")
         else:
             await status_msg.edit_text(f"{EMOJI['error']} Не удалось получить ответ. Попробуй ещё раз позже.", parse_mode="HTML")
             logger.warning(f"⚠️ AI ошибка после {AI_MAX_RETRIES} попыток: {result['error']}")
@@ -2761,12 +2956,26 @@ async def on_inline_result_chosen(chosen: ChosenInlineResult):
     if user.username:
         footer_lines.append(f"📛 @{user.username}")
     footer = "\n".join(footer_lines)
+    footer_md = "\n".join(["", "─" * 20, f"👤 **Запросил:** `{user.id}`"] + ([f"📛 @{user.username}"] if user.username else []))
 
     if result["success"]:
-        answer = markdown_to_html(result["text"])
         display_query = text[:400] + "…" if len(text) > 400 else text
         safe_query = safe_html_text(display_query)
+        answer = markdown_to_html(result["text"])
         final_text = f"✨ <b>AI:</b>\n\n<b>Запрос:</b> <i>{safe_query}</i>\n\n{answer}{footer}"
+        if RICH_FORMAT_ENABLED and _rich_fail_streak < RICH_FAIL_LIMIT:
+            answer_md = f"✨ **AI:**\n\n**Запрос:** *{display_query}*\n\n{result['text']}{footer_md}"
+            resp = await _tg_api_call("editMessageText", {
+                "inline_message_id": chosen.inline_message_id,
+                "rich_message": {"markdown": answer_md},
+            })
+            if resp.get("ok"):
+                _rich_ok()
+                logger.info(f"✅ Inline-сообщение отредактировано (rich) для user={user.id}")
+                return
+            _rich_fail()
+            logger.warning(f"⚠️ Rich-редактирование inline не удалось: {resp.get('description', '?')}")
+    
     else:
         final_text = f"❌ {result['error']}{footer}"
 
